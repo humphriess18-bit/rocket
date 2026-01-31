@@ -1,0 +1,438 @@
+# rocket_league_2d.py
+# Feature-complete 2D Rocket League-like prototype
+# Requires: Python 3.8+ and pygame 2.x
+#
+# Controls:
+#  Player 1: W/A/S/D to accelerate/turn/brake, Space to boost
+#  Player 2: Up/Left/Down/Right to accelerate/turn/brake, Right Ctrl to boost
+#
+# Run: python rocket_league_2d.py
+
+import math
+import random
+import sys
+import time
+from dataclasses import dataclass
+from typing import Tuple, List
+
+import pygame
+
+# ----------------------------
+# Configurable constants
+# ----------------------------
+SCREEN_WIDTH = 1280
+SCREEN_HEIGHT = 720
+FPS = 60
+
+FIELD_PADDING = 60
+FIELD_COLOR = (34, 139, 34)  # grass-like
+LINE_COLOR = (230, 230, 230)
+GOAL_WIDTH = 240
+GOAL_DEPTH = 40
+
+BALL_RADIUS = 18
+BALL_MASS = 1.0
+BALL_FRICTION = 0.995  # per frame multiplier
+
+CAR_WIDTH = 48
+CAR_HEIGHT = 28
+CAR_MASS = 3.0
+CAR_MAX_SPEED = 700.0  # px/s
+CAR_ACCEL = 1400.0     # px/s^2
+CAR_REVERSE_ACCEL = 800.0
+CAR_TURN_SPEED = 220.0 # deg/s at full velocity factor
+CAR_DRIFT_FACTOR = 0.92
+CAR_FRICTION = 0.985
+BOOST_MAX = 100.0
+BOOST_ACC = 200.0       # boost acceleration px/s^2
+BOOST_CONSUMPTION = 40.0  # units per second while boosting
+BOOST_PAD_RECHARGE = BOOST_MAX
+BOOST_PAD_RADIUS = 30
+
+KICK_IMPULSE = 220.0  # impulse applied to ball on car collision
+
+ROUND_TIME = 180  # seconds
+
+# Colors
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+TEAM1_COLOR = (60, 120, 215)  # blue
+TEAM2_COLOR = (215, 80, 60)   # orange
+HUD_BG = (20, 20, 20, 180)
+
+# ----------------------------
+# Utility functions
+# ----------------------------
+def clamp(x, a, b):
+    return max(a, min(b, x))
+
+def vec_length(v):
+    return math.hypot(v[0], v[1])
+
+def normalize(v):
+    l = vec_length(v)
+    if l == 0:
+        return (0.0, 0.0)
+    return (v[0]/l, v[1]/l)
+
+def rotate_vector(v, angle_deg):
+    a = math.radians(angle_deg)
+    ca = math.cos(a); sa = math.sin(a)
+    return (v[0]*ca - v[1]*sa, v[0]*sa + v[1]*ca)
+
+def angle_to_vector(angle_deg):
+    a = math.radians(angle_deg)
+    return (math.cos(a), math.sin(a))
+
+def vector_to_angle(v):
+    return math.degrees(math.atan2(v[1], v[0]))
+
+# ----------------------------
+# Game objects
+# ----------------------------
+@dataclass
+class Ball:
+    pos: pygame.Vector2
+    vel: pygame.Vector2
+    radius: float = BALL_RADIUS
+    mass: float = BALL_MASS
+
+    def update(self, dt):
+        # Apply friction
+        self.vel *= BALL_FRICTION ** (dt * FPS)
+        self.pos += self.vel * dt
+
+    def draw(self, surf):
+        pygame.draw.circle(surf, WHITE, (int(self.pos.x), int(self.pos.y)), self.radius)
+        # simple shading
+        pygame.draw.circle(surf, (200,200,200), (int(self.pos.x-6), int(self.pos.y-6)), int(self.radius*0.35))
+
+@dataclass
+class BoostPad:
+    pos: pygame.Vector2
+    radius: int = BOOST_PAD_RADIUS
+    active: bool = True
+    recharge_time: float = 5.0
+    timer: float = 0.0
+
+    def update(self, dt):
+        if not self.active:
+            self.timer += dt
+            if self.timer >= self.recharge_time:
+                self.active = True
+                self.timer = 0.0
+
+    def draw(self, surf):
+        color = (0, 200, 220) if self.active else (50, 50, 50)
+        pygame.draw.circle(surf, color, (int(self.pos.x), int(self.pos.y)), self.radius)
+        pygame.draw.circle(surf, WHITE, (int(self.pos.x), int(self.pos.y)), int(self.radius*0.6), 2)
+
+class Car:
+    def __init__(self, pos: Tuple[float,float], angle_deg: float, color: Tuple[int,int,int], controls: dict):
+        self.pos = pygame.Vector2(pos)
+        self.vel = pygame.Vector2(0.0, 0.0)
+        self.angle = angle_deg  # degrees, 0 = right
+        self.angular_velocity = 0.0
+        self.color = color
+        self.controls = controls
+        self.width = CAR_WIDTH
+        self.height = CAR_HEIGHT
+        self.boost = BOOST_MAX
+        self.score = 0
+        self.touching_ground = True
+        self.last_touch_time = 0.0
+
+        # visual tumble for effects
+        self.tilt = 0.0
+
+    def update(self, dt, keys, field_rect):
+        # Input
+        forward = keys[self.controls['forward']]
+        back = keys[self.controls['back']]
+        left = keys[self.controls['left']]
+        right = keys[self.controls['right']]
+        boosting = keys[self.controls['boost']]
+
+        # Forward/back thrust
+        forward_acc = 0.0
+        if forward:
+            forward_acc += CAR_ACCEL
+        if back:
+            forward_acc -= CAR_REVERSE_ACCEL
+
+        # Boost adds acceleration in facing direction if available and moving forward
+        boost_acc = 0.0
+        if boosting and self.boost > 0:
+            boost_acc += BOOST_ACC
+            self.boost -= BOOST_CONSUMPTION * dt
+            self.boost = max(0.0, self.boost)
+
+        # Compute forward vector
+        facing = pygame.Vector2(math.cos(math.radians(self.angle)), math.sin(math.radians(self.angle)))
+        acc = facing * (forward_acc + boost_acc)
+
+        # integrate linear motion (semi-implicit Euler)
+        self.vel += acc * dt
+
+        # top speed clamp
+        if self.vel.length() > CAR_MAX_SPEED:
+            self.vel.scale_to_length(CAR_MAX_SPEED)
+
+        # Turning scaled by speed factor
+        speed_frac = clamp(self.vel.length() / CAR_MAX_SPEED, 0.0, 1.0)
+        turn_input = 0.0
+        if left:
+            turn_input -= 1.0
+        if right:
+            turn_input += 1.0
+
+        turn_speed = CAR_TURN_SPEED * (0.3 + 0.7*(1.0 - speed_frac))  # easier to turn at low speed
+        self.angle += turn_input * turn_speed * dt
+
+        # drift / lateral friction
+        # remove lateral component of velocity relative to facing
+        forward_vel = facing * self.vel.dot(facing)
+        lateral_vel = self.vel - forward_vel
+        self.vel = forward_vel + lateral_vel * CAR_DRIFT_FACTOR
+
+        # global friction
+        self.vel *= CAR_FRICTION ** (dt * FPS)
+
+        # integrate position
+        self.pos += self.vel * dt
+
+        # keep inside field
+        if self.pos.x < field_rect.left + self.width/2:
+            self.pos.x = field_rect.left + self.width/2
+            self.vel.x *= -0.3
+        if self.pos.x > field_rect.right - self.width/2:
+            self.pos.x = field_rect.right - self.width/2
+            self.vel.x *= -0.3
+        if self.pos.y < field_rect.top + self.height/2:
+            self.pos.y = field_rect.top + self.height/2
+            self.vel.y *= -0.3
+        if self.pos.y > field_rect.bottom - self.height/2:
+            self.pos.y = field_rect.bottom - self.height/2
+            self.vel.y *= -0.3
+
+        # small tilt effect
+        self.tilt = (-turn_input * 8.0) * (0.3 + 0.7*(self.vel.length()/CAR_MAX_SPEED))
+
+    def draw(self, surf):
+        # Draw car as rotated rounded rectangle
+        rect_surf = pygame.Surface((self.width*2, self.height*2), pygame.SRCALPHA)
+        r = pygame.Rect(0, 0, self.width, self.height)
+        r.center = (self.width, self.height)
+        pygame.draw.rect(rect_surf, self.color, r, border_radius=8)
+        # windows
+        win = pygame.Rect(0,0, int(self.width*0.6), int(self.height*0.4))
+        win.center = (self.width, int(self.height*0.6))
+        pygame.draw.rect(rect_surf, (200, 220, 255), win, border_radius=4)
+        # thruster glow when boosting
+        if self.boost < BOOST_MAX:
+            pass
+        # rotate & blit
+        rotated = pygame.transform.rotate(rect_surf, -self.angle + self.tilt)
+        r2 = rotated.get_rect(center=(int(self.pos.x), int(self.pos.y)))
+        surf.blit(rotated, r2.topleft)
+        # small boost meter above car
+        w = int(self.width * 0.9)
+        h = 5
+        meter_rect = pygame.Rect(int(self.pos.x - w/2), int(self.pos.y - self.height/2 - 12), w, h)
+        pygame.draw.rect(surf, (30,30,30), meter_rect)
+        inner = pygame.Rect(meter_rect.left+1, meter_rect.top+1, int((w-2)*(self.boost/BOOST_MAX)), h-2)
+        pygame.draw.rect(surf, (255, 215, 0), inner)
+
+    def rect(self):
+        return pygame.Rect(self.pos.x - self.width/2, self.pos.y - self.height/2, self.width, self.height)
+
+# ----------------------------
+# Collision helpers
+# ----------------------------
+def resolve_ball_wall(ball: Ball, field_rect: pygame.Rect, goals):
+    # Bounce off walls except gaps for goals
+    left_gap = (field_rect.centery - GOAL_WIDTH/2, field_rect.centery + GOAL_WIDTH/2)
+    # left wall
+    if ball.pos.x - ball.radius < field_rect.left:
+        # check if inside goal vertical range
+        if not (left_gap[0] <= ball.pos.y <= left_gap[1]):
+            ball.pos.x = field_rect.left + ball.radius
+            ball.vel.x *= -0.8
+    # right wall
+    if ball.pos.x + ball.radius > field_rect.right:
+        if not (left_gap[0] <= ball.pos.y <= left_gap[1]):
+            ball.pos.x = field_rect.right - ball.radius
+            ball.vel.x *= -0.8
+    # top
+    if ball.pos.y - ball.radius < field_rect.top:
+        ball.pos.y = field_rect.top + ball.radius
+        ball.vel.y *= -0.8
+    # bottom
+    if ball.pos.y + ball.radius > field_rect.bottom:
+        ball.pos.y = field_rect.bottom - ball.radius
+        ball.vel.y *= -0.8
+
+def ball_car_collision(ball: Ball, car: Car):
+    # approximate car as circle for collision simplicity
+    car_center = pygame.Vector2(car.pos)
+    car_radius = max(car.width, car.height) * 0.6
+    delta = ball.pos - car_center
+    dist = delta.length()
+    min_dist = ball.radius + car_radius
+    if dist == 0:
+        dist = 0.001
+    if dist < min_dist:
+        # push ball out
+        n = delta / dist
+        overlap = min_dist - dist
+        ball.pos += n * overlap
+
+        # relative velocity
+        rel_vel = ball.vel - car.vel
+        vel_along_n = rel_vel.dot(n)
+        # impulse scalar
+        if vel_along_n < 0:
+            e = 0.6  # restitution
+            j = -(1 + e) * vel_along_n
+            j /= (1/ball.mass + 1/CAR_MASS)
+            impulse = n * j
+            ball.vel += impulse / ball.mass
+            # add a bit of car directional push
+            facing = pygame.Vector2(math.cos(math.radians(car.angle)), math.sin(math.radians(car.angle)))
+            ball.vel += facing * (KICK_IMPULSE * clamp(car.vel.length()/CAR_MAX_SPEED, 0.2, 1.0) ) / ball.mass
+            car.last_touch_time = time.time()
+
+# ----------------------------
+# Game initialization
+# ----------------------------
+def create_field():
+    field_rect = pygame.Rect(FIELD_PADDING, FIELD_PADDING, SCREEN_WIDTH - 2*FIELD_PADDING, SCREEN_HEIGHT - 2*FIELD_PADDING)
+    return field_rect
+
+def create_boost_pads(field_rect):
+    pads = []
+    # 6 pads: two corners near each goal and two midfield
+    pads_pos = [
+        (field_rect.left + 120, field_rect.top + 120),
+        (field_rect.left + 120, field_rect.bottom - 120),
+        (field_rect.right - 120, field_rect.top + 120),
+        (field_rect.right - 120, field_rect.bottom - 120),
+        (field_rect.centerx - 220, field_rect.centery),
+        (field_rect.centerx + 220, field_rect.centery),
+    ]
+    for p in pads_pos:
+        pads.append(BoostPad(pygame.Vector2(p)))
+    return pads
+
+# ----------------------------
+# Main game loop
+# ----------------------------
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("2D Rocket League Prototype")
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont('Arial', 22)
+    bigfont = pygame.font.SysFont('Arial', 56)
+
+    field_rect = create_field()
+
+    # Create ball and cars
+    ball = Ball(pygame.Vector2(field_rect.center), pygame.Vector2(0.0, 0.0))
+
+    p1_start = (field_rect.centerx - 200, field_rect.centery)
+    p2_start = (field_rect.centerx + 200, field_rect.centery)
+    p1_controls = {'forward': pygame.K_w, 'back': pygame.K_s, 'left': pygame.K_a, 'right': pygame.K_d, 'boost': pygame.K_SPACE}
+    p2_controls = {'forward': pygame.K_UP, 'back': pygame.K_DOWN, 'left': pygame.K_LEFT, 'right': pygame.K_RIGHT, 'boost': pygame.K_RCTRL}
+
+    car1 = Car(p1_start, 0.0, TEAM1_COLOR, p1_controls)
+    car2 = Car(p2_start, 180.0, TEAM2_COLOR, p2_controls)
+
+    boost_pads = create_boost_pads(field_rect)
+
+    start_time = time.time()
+    paused = False
+    show_countdown = False
+    countdown_timer = 3.0
+    round_remaining = ROUND_TIME
+    last_time = time.time()
+
+    def reset_after_score(scoring_team):
+        # increment
+        if scoring_team == 1:
+            car1.score += 1
+        elif scoring_team == 2:
+            car2.score += 1
+        # reset positions
+        ball.pos = pygame.Vector2(field_rect.center)
+        ball.vel = pygame.Vector2(0.0, 0.0)
+        car1.pos = pygame.Vector2(p1_start)
+        car1.vel = pygame.Vector2(0.0, 0.0)
+        car1.boost = BOOST_MAX
+        car2.pos = pygame.Vector2(p2_start)
+        car2.vel = pygame.Vector2(0.0, 0.0)
+        car2.boost = BOOST_MAX
+        # reset boost pads
+        for pad in boost_pads:
+            pad.active = True
+            pad.timer = 0.0
+
+    # simple sound synth using pygame.sndarray (generate tones)
+    try:
+        freq = 44100
+        beep_surf = None
+        def make_sound(freq_hz, duration=0.12, volume=0.2):
+            sample_count = int(freq * duration)
+            arr = (numpy.sin(2.0 * numpy.pi * numpy.arange(sample_count) * (freq_hz / freq))).astype(numpy.float32)
+            surf = pygame.sndarray.make_sound((arr * 32767).astype(numpy.int16))
+            surf.set_volume(volume)
+            return surf
+    except Exception:
+        make_sound = None
+
+    # Game loop
+    running = True
+    while running:
+        dt = clock.tick(FPS) / 1000.0
+
+        # Event handling
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                if event.key == pygame.K_p:
+                    paused = not paused
+                if event.key == pygame.K_r:
+                    # restart match
+                    car1.score = car2.score = 0
+                    round_remaining = ROUND_TIME
+                    start_time = time.time()
+                    reset_after_score(None)
+                if event.key == pygame.K_SPACE and not paused:
+                    pass
+
+        keys = pygame.key.get_pressed()
+        if not paused:
+            # Countdown handling
+            if show_countdown:
+                countdown_timer -= dt
+                if countdown_timer <= 0:
+                    show_countdown = False
+            else:
+                # update cars
+                car1.update(dt, keys, field_rect)
+                car2.update(dt, keys, field_rect)
+
+                # update ball
+                ball.update(dt)
+
+                # update boost pads
+                for pad in boost_pads:
+                    pad.update(dt)
+                    # pickup
+                    if pad.active and (ball.pos.distance_to(pad.pos) < pad.radius + ball.radius):
+                        pad.active = False
+                        # tiny nudge to ball
+                        dirn = normalize((ball.pos.x - pad.pos.x,
